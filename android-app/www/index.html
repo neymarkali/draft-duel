@@ -23,9 +23,9 @@
   --r:18px; --safe:env(safe-area-inset-bottom,0px);
 }
 html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
-html,body{margin:0;padding:0;background:var(--bg);color:var(--txt);
+html,body{margin:0;padding:0;background:var(--bg);color:var(--txt);height:100%;overflow:hidden;
   font-family:"Noto Kufi Arabic","Tajawal","Segoe UI",system-ui,-apple-system,"Roboto",sans-serif}
-body{min-height:100vh;min-height:100dvh;overflow-x:hidden;overscroll-behavior-y:contain}
+body{min-height:100vh;min-height:100svh;overflow-x:hidden;overscroll-behavior:none;-webkit-overflow-scrolling:touch}
 button{font-family:inherit;color:inherit;border:0;background:none;cursor:pointer;
   touch-action:manipulation;-webkit-user-select:none;user-select:none}
 input,select{font-family:inherit}
@@ -34,7 +34,7 @@ a{color:var(--green);text-decoration:none}
 .hide{display:none!important}
 
 /* ---------- splash / auth ---------- */
-.auth{min-height:100vh;min-height:100dvh;display:flex;flex-direction:column;justify-content:center;padding:28px 22px calc(28px + var(--safe));
+.auth{min-height:100vh;min-height:100svh;display:flex;overflow-y:auto;flex-direction:column;justify-content:center;padding:28px 22px calc(28px + var(--safe));
   background:
     radial-gradient(120% 60% at 50% -10%, rgba(31,224,139,.22), transparent 60%),
     radial-gradient(90% 50% at 100% 100%, rgba(255,197,61,.10), transparent 60%), var(--bg)}
@@ -63,7 +63,7 @@ a{color:var(--green);text-decoration:none}
 .hint{color:var(--mut);font-size:12px;line-height:1.8}
 
 /* ---------- app shell ---------- */
-.app{padding-bottom:calc(84px + var(--safe));min-height:100vh;min-height:100dvh}
+.app{height:100%;height:100svh;overflow-y:auto;-webkit-overflow-scrolling:touch;padding-bottom:calc(84px + var(--safe))}
 .top{position:sticky;top:0;z-index:30;padding:calc(10px + env(safe-area-inset-top,0px)) 16px 10px;
   display:flex;align-items:center;gap:10px;background:#06120D;
   border-bottom:1px solid rgba(27,58,44,.7)}
@@ -190,7 +190,7 @@ a{color:var(--green);text-decoration:none}
 .rules td{padding:9px 4px;border-bottom:1px solid var(--line);color:var(--mut)}
 .rules td:last-child{text-align:left;color:var(--green);font-weight:800;white-space:nowrap}
 .rules tr:last-child td{border:0}
-.setup{min-height:100vh;min-height:100dvh;display:flex;flex-direction:column;justify-content:center;padding:26px}
+.setup{min-height:100vh;min-height:100svh;display:flex;overflow-y:auto;flex-direction:column;justify-content:center;padding:26px}
 .foot{text-align:center;color:#4C6B5C;font-size:11px;padding:22px 10px 6px;line-height:1.9}
 </style>
 </head>
@@ -368,7 +368,8 @@ async function loadMe() {
 
 /* ================= shell ================= */
 function renderApp(resetScroll) {
-  const y = window.scrollY || 0;
+  const _app = document.querySelector('.app');
+  const y = _app ? _app.scrollTop : (window.scrollY || 0);
   const me = S.me || { user: {}, stats: {} };
   const st = me.stats || {};
   $('#app').innerHTML =
@@ -384,7 +385,8 @@ function renderApp(resetScroll) {
     '</div>';
   wireNav();
   view();
-  window.scrollTo(0, resetScroll ? 0 : y);
+  const _a2 = document.querySelector('.app');
+  if (_a2) _a2.scrollTop = resetScroll ? 0 : y;
 }
 function nav() {
   const items = [['squad', 'الملعب', 'M3 21h18M5 21V7l7-4 7 4v14M9 21v-6h6v6'], ['market', 'اللاعبون', 'M3 6h18M3 12h18M3 18h18'], ['board', 'الترتيب', 'M4 20h4V10H4zM10 20h4V4h-4zM16 20h4v-7h-4z'], ['account', 'حسابي', 'M12 12a4 4 0 100-8 4 4 0 000 8zM4 21a8 8 0 0116 0']];
@@ -666,9 +668,11 @@ function closeSheet() { const el = $('#sheet'); if (el) el.remove(); }
 /* redraw only the active view: no full-page rebuild, so taps don't shift the screen */
 function refreshView() {
   if (!$('#view')) return renderApp();
-  const y = window.scrollY || 0;
+  const _a = document.querySelector('.app');
+  const y = _a ? _a.scrollTop : (window.scrollY || 0);
   view();
-  window.scrollTo(0, y);
+  const _a3 = document.querySelector('.app');
+  if (_a3) _a3.scrollTop = y;
 }
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
