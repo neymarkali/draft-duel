@@ -22,10 +22,12 @@
   --gold:#FFC53D; --red:#FF5C6C; --blue:#5AA9FF;
   --r:18px; --safe:env(safe-area-inset-bottom,0px);
 }
+html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
 html,body{margin:0;padding:0;background:var(--bg);color:var(--txt);
   font-family:"Noto Kufi Arabic","Tajawal","Segoe UI",system-ui,-apple-system,"Roboto",sans-serif}
 body{min-height:100vh;min-height:100dvh;overflow-x:hidden;overscroll-behavior-y:contain}
-button{font-family:inherit;color:inherit;border:0;background:none;cursor:pointer}
+button{font-family:inherit;color:inherit;border:0;background:none;cursor:pointer;
+  touch-action:manipulation;-webkit-user-select:none;user-select:none}
 input,select{font-family:inherit}
 a{color:var(--green);text-decoration:none}
 ::-webkit-scrollbar{width:0;height:0}
@@ -52,8 +54,8 @@ a{color:var(--green);text-decoration:none}
   color:var(--txt);font-size:15px;outline:none;transition:.18s}
 .field input:focus{border-color:var(--green);box-shadow:0 0 0 3px rgba(31,224,139,.12)}
 .btn{width:100%;padding:15px;border-radius:14px;font-size:15px;font-weight:800;
-  background:linear-gradient(145deg,var(--green),var(--green2));color:#04140D;transition:transform .12s,opacity .12s}
-.btn:active{transform:scale(.985)}
+  background:linear-gradient(145deg,var(--green),var(--green2));color:#04140D;transition:opacity .12s}
+.btn:active{opacity:.86}
 .btn:disabled{opacity:.45}
 .btn.ghost{background:var(--surface2);color:var(--txt);border:1px solid var(--line)}
 .btn.danger{background:#2A0E12;color:var(--red);border:1px solid #4A1A20}
@@ -97,8 +99,9 @@ a{color:var(--green);text-decoration:none}
 .pitch .circle{position:absolute;top:50%;left:50%;width:90px;height:90px;transform:translate(-50%,-50%);
   border:1px solid rgba(255,255,255,.10);border-radius:50%;pointer-events:none}
 .row{display:flex;flex-wrap:wrap;justify-content:center;gap:6px;margin:12px 0;position:relative;z-index:1}
-.slot{width:64px;display:flex;flex-direction:column;align-items:center;gap:4px;padding:2px;border-radius:12px;transition:transform .12s}
-.slot:active{transform:scale(.96)}
+.slot{width:64px;display:flex;flex-direction:column;align-items:center;gap:4px;padding:2px;border-radius:12px;
+  background:transparent;transition:background .12s}
+.slot:active{background:rgba(31,224,139,.10)}
 .slot .av{position:relative;width:46px;height:46px;border-radius:50%;display:grid;place-items:center;font-size:13px;
   font-weight:800;background:#0A2A1D;border:2px dashed rgba(31,224,139,.45);color:var(--green)}
 .slot.has .av{border:2px solid var(--green);background:#0D3023;overflow:hidden;color:var(--txt)}
@@ -121,7 +124,7 @@ a{color:var(--green);text-decoration:none}
   animation:up .18s ease;will-change:transform}
 @keyframes up{from{transform:translateY(3%)}to{transform:none}}
 .sheet .shead{position:sticky;top:0;z-index:2;padding:calc(12px + env(safe-area-inset-top,0px)) 16px 12px;
-  background:rgba(5,14,10,.94);border-bottom:1px solid var(--line);backdrop-filter:blur(12px)}
+  background:#050E0A;border-bottom:1px solid var(--line)}
 .sheet .shead .t{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
 .sheet .shead h3{margin:0;font-size:16px}
 .x{width:34px;height:34px;border-radius:11px;background:var(--surface2);border:1px solid var(--line);
@@ -168,7 +171,7 @@ a{color:var(--green);text-decoration:none}
 
 /* ---------- bottom nav ---------- */
 .nav{position:fixed;bottom:0;left:0;right:0;z-index:40;display:flex;padding:8px 10px calc(8px + var(--safe));
-  background:rgba(7,20,14,.96);border-top:1px solid var(--line);backdrop-filter:blur(14px)}
+  background:#07140E;border-top:1px solid var(--line)}
 .nav button{flex:1;display:flex;flex-direction:column;align-items:center;gap:3px;padding:6px 0;color:var(--mut);
   font-size:10px;font-weight:700;border-radius:12px}
 .nav button.on{color:var(--green)}
@@ -488,12 +491,12 @@ function showActions(pid) {
     '<button class="btn" id="setcap"' + (isCap ? ' disabled' : '') + '>' + (isCap ? 'هو الكابتن ✓' : 'اجعله الكابتن (×٢)') + '</button>' +
     '<button class="btn ghost" id="swap" style="margin-top:9px">تغيير اللاعب</button>' +
     '<button class="btn danger" id="rm" style="margin-top:9px">إزالة من التشكيلة</button>');
-  $('#setcap').onclick = () => { S.cap = p.id; closeSheet(); renderApp(); };
+  $('#setcap').onclick = () => { S.cap = p.id; closeSheet(); refreshView(); };
   $('#swap').onclick = () => { closeSheet(); openMarket(p.pos, p.id); };
   $('#rm').onclick = () => {
     if (S.cap === p.id) S.cap = null;
     S.draft = S.draft.filter(x => x.id !== p.id);
-    closeSheet(); renderApp();
+    closeSheet(); refreshView();
   };
 }
 function prowInner(p, sub) {
@@ -582,7 +585,7 @@ async function loadMarket() {
         return;
       }
       if (!S.cap) S.cap = p.id;
-      closeSheet(); renderApp();
+      closeSheet(); refreshView();
     });
   } catch (e) {
     const list = $('#mlist'); if (list) { list.className = 'empty'; list.textContent = msg(e.message); }
@@ -660,6 +663,13 @@ function openSheet(title, html) {
   return $('#sheet');
 }
 function closeSheet() { const el = $('#sheet'); if (el) el.remove(); }
+/* redraw only the active view: no full-page rebuild, so taps don't shift the screen */
+function refreshView() {
+  if (!$('#view')) return renderApp();
+  const y = window.scrollY || 0;
+  view();
+  window.scrollTo(0, y);
+}
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
