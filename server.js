@@ -1,149 +1,271 @@
 'use strict';
-// Draft Duel server. No npm dependencies: Node 22+ only.
+// Fantasy Duel server — Node 22+, no npm dependencies.
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
-const crypto = require('node:crypto');
 const { open } = require('./lib/db');
-const duel = require('./lib/duel');
-const { COUNTRIES, BOLD_RATE } = require('./lib/scoring');
+const fantasy = require('./lib/fantasy');
 const sync = require('./lib/sync');
-const apif = require('./lib/apif');
 const auth_ = require('./lib/auth');
-const prof = require('./lib/profile');
+const webhooks = require('./lib/webhooks');
 
 try { // tiny .env loader
   for (const l of fs.readFileSync(path.join(__dirname, '.env'), 'utf8').split('\n')) {
-    const m = l.match(/^\s*([A-Z_]+)\s*=\s*(.*)\s*$/); if (m && !(m[1] in process.env)) process.env[m[1]] = m[2];
+    const m = l.match(/^\s*([A-Z_]+)\s*=\s*(.*)\s*$/);
+    if (m && !(m[1] in process.env)) process.env[m[1]] = m[2].replace(/^['"]|['"]$/g, '');
   }
 } catch (_) {}
 
 const PORT = +process.env.PORT || 3000;
-const KEY = process.env.FOOTBALL_DATA_KEY || '';
-const APIF = process.env.APIF_KEY || '';
-const SEASON = +process.env.SEASON || 2024;
-const REPLAY = process.env.REPLAY ? process.env.REPLAY === '1' : SEASON <= 2024; // free API-Football plan: old seasons only
-const LEAGUES = (process.env.LEAGUES || 'PL,PD,SA').split(',');
 const ADMIN = process.env.ADMIN_KEY || '';
-const DEMO = process.env.DEMO ? process.env.DEMO === '1' : !(KEY || APIF);
-const db = open(process.env.DB_PATH || path.join(__dirname, 'data', 'draft-duel.db'));
-const ctx = { db, demo: DEMO };
+const BASE_URL = process.env.BASE_URL || ('http://localhost:' + PORT);
+const db = open(process.env.DB_PATH || path.join(__dirname, 'data', 'fantasy.db'));
 const log = (m) => console.log(new Date().toISOString() + ' ' + m);
-const doRound = (L) => APIF ? apif.syncRound(ctx, APIF, LEAGUES, { season: SEASON, replay: REPLAY }, L) : sync.syncSquads(ctx, KEY, LEAGUES, L);
-const doResults = (L) => APIF ? apif.syncResults(ctx, APIF, { replay: REPLAY }, L) : sync.syncResults(ctx, KEY, L);
 
 const PUB = path.join(__dirname, 'public');
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.png': 'image/png', '.webmanifest': 'application/manifest+json' };
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.png': 'image/png',
+  '.webmanifest': 'application/manifest+json', '.woff2': 'font/woff2',
+};
 
-const hits = new Map(); // naive per-IP rate limit
+const hits = new Map();
 function limited(ip) {
-  const now = Date.now(), w = hits.get(ip) || [];
-  const recent = w.filter(t => now - t < 10000); recent.push(now); hits.set(ip, recent);
-  return recent.length > 80;
+  const now = Date.now(), w = (hits.get(ip) || []).filter(t => now - t < 10000);
+  w.push(now); hits.set(ip, w);
+  return w.length > 120;
 }
 setInterval(() => { const n = Date.now(); for (const [k, v] of hits) if (!v.some(t => n - t < 10000)) hits.delete(k); }, 60000).unref();
 
+const CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET,POST,DELETE,OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type,Authorization',
+  'Access-Control-Max-Age': '86400',
+};
+
 function json(res, code, obj) {
-  const b = JSON.stringify(obj);
-  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-  res.end(b);
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...CORS });
+  res.end(JSON.stringify(obj));
 }
 function body(req) {
   return new Promise((ok, no) => {
     let s = '';
-    req.on('data', c => { s += c; if (s.length > 10000) { no(new Error('too large')); req.destroy(); } });
+    req.on('data', c => { s += c; if (s.length > 20000) { no(new Error('too large')); req.destroy(); } });
     req.on('end', () => { try { ok(s ? JSON.parse(s) : {}); } catch (e) { no(e); } });
     req.on('error', no);
   });
 }
-function bearer(req) { return (req.headers.authorization || '').replace(/^Bearer\s+/i, ''); }
-function auth(req) { return auth_.userFromToken(db, bearer(req)); }
-const BASE_URL = process.env.BASE_URL || ('http://localhost:' + PORT);
-const GOOGLE_ID = process.env.GOOGLE_CLIENT_ID || '';
+const bearer = (req) => (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+const auth = (req) => auth_.userFromToken(db, bearer(req));
 
-function warBoard() {
-  const rows = db.prepare('SELECT country,pts FROM war').all();
-  const m = Object.fromEntries(rows.map(r => [r.country, r.pts]));
-  return COUNTRIES.map(c => ({ c, v: m[c] || 0 })).sort((a, b) => b.v - a.v);
+const LEAGUES = [
+  { code: 'PL', name: 'الدوري الإنجليزي', country: 'إنجلترا', color: '#3D195B' },
+  { code: 'PD', name: 'الدوري الإسباني', country: 'إسبانيا', color: '#EE8707' },
+  { code: 'SA', name: 'الدوري الإيطالي', country: 'إيطاليا', color: '#0B7A3B' },
+];
+const liveLeagues = () => LEAGUES.filter(l => l.code === 'PL' || (process.env.APIF_KEY && sync.LEAGUES.includes(l.code)));
+
+const SCORING = [
+  ['المشاركة (أقل من ٦٠ دقيقة)', '١'],
+  ['المشاركة (٦٠ دقيقة أو أكثر)', '٢'],
+  ['هدف — مهاجم', '٤'],
+  ['هدف — وسط', '٥'],
+  ['هدف — مدافع أو حارس', '٦'],
+  ['تمريرة حاسمة', '٣'],
+  ['شباك نظيفة — حارس ومدافع', '٤'],
+  ['شباك نظيفة — وسط', '١'],
+  ['تصدي (كل ٣ تصديات)', '١'],
+  ['تصدي ركلة جزاء', '٥'],
+  ['إهدار ركلة جزاء', '-٢'],
+  ['إنذار', '-١'],
+  ['طرد', '-٣'],
+  ['هدف في مرماه', '-٢'],
+  ['نقاط المكافأة (أفضل لاعب في المباراة)', '١–٣'],
+  ['الكابتن', '×٢'],
+];
+
+function squadPayload(userId, gw) {
+  const sq = fantasy.squadView(db, userId, gw);
+  if (!sq) return null;
+  return sq;
 }
 
 async function api(req, res, url) {
   const p = url.pathname, m = req.method;
-  if (p === '/api/config' && m === 'GET') return json(res, 200, { googleClientId: GOOGLE_ID, countries: COUNTRIES, boldRate: BOLD_RATE, demo: DEMO, picks: duel.PICKS, total: duel.TOTAL, pickMs: duel.PICK_MS, now: Date.now() });
-  if (p === '/api/war' && m === 'GET') return json(res, 200, { war: warBoard() });
+  const q = url.searchParams;
+
+  if (m === 'OPTIONS') { res.writeHead(204, CORS); return res.end(); }
+
+  if (p === '/api/config' && m === 'GET') {
+    const players = db.prepare('SELECT COUNT(*) c FROM players').get().c;
+    const rounds = db.prepare('SELECT COUNT(*) c FROM rounds').get().c;
+    return json(res, 200, {
+      name: 'فانتزي دراف',
+      budget: fantasy.RULES.budget,
+      maxGK: fantasy.RULES.maxGK,
+      size: fantasy.RULES.size,
+      maxPerClub: fantasy.RULES.maxPerClub,
+      captainMultiplier: fantasy.RULES.captainMultiplier,
+      scoring: SCORING,
+      leagues: LEAGUES,
+      liveLeagues: liveLeagues().map(l => l.code),
+      data: { players, rounds, apif: !!process.env.APIF_KEY },
+      now: Date.now(),
+    });
+  }
 
   const send = (r) => { const { code, ...rest } = r; return json(res, code || 200, rest); };
-  if (p === '/api/register' && m === 'POST') return send(auth_.register(db, await body(req)));
+  if (p === '/api/register' && m === 'POST') {
+    const r = auth_.register(db, await body(req));
+    if (r.code === 200 && r.user) {
+      webhooks.emit(webhooks.EVENTS.USER_REGISTERED, {
+        userId: r.user.id, name: r.user.name, createdAt: Date.now(),
+      }, log);
+    }
+    return send(r);
+  }
   if (p === '/api/login' && m === 'POST') return send(auth_.login(db, await body(req)));
-  if (p === '/api/google' && m === 'POST') return send(await auth_.google(db, await body(req), GOOGLE_ID));
   if (p === '/api/forgot' && m === 'POST') return send(await auth_.forgot(db, await body(req), BASE_URL, log));
   if (p === '/api/reset' && m === 'POST') return send(auth_.reset(db, await body(req)));
-  if (p === '/api/leaderboard' && m === 'GET') return json(res, 200, { top: prof.leaderboard(db, 20) });
-  let pm = p.match(/^\/api\/player\/([a-f0-9]+)$/);
-  if (pm && m === 'GET') { const o = prof.profile(db, pm[1], false); return o ? json(res, 200, o) : json(res, 404, { error: 'not_found' }); }
 
   if (p.startsWith('/api/admin/')) {
-    if (!ADMIN || url.searchParams.get('key') !== ADMIN) return json(res, 403, { error: 'forbidden' });
-    if (!KEY && !APIF) return json(res, 400, { error: 'APIF_KEY or FOOTBALL_DATA_KEY not set' });
-    const out = [];
-    const L = (x) => { out.push(x); log(x); };
+    if (!ADMIN || q.get('key') !== ADMIN) return json(res, 403, { error: 'forbidden' });
+    const out = []; const L = (x) => { out.push(x); log(x); };
     try {
-      if (p === '/api/admin/sync') await doRound(L);
-      else if (p === '/api/admin/results') await doResults(L);
-      else return json(res, 404, { error: 'not_found' });
+      if (p === '/api/admin/sync') {
+        await sync.syncStatic(db, L);
+        await sync.refresh(db, L, { force: true });
+      } else if (p === '/api/admin/status') {
+        const rows = db.prepare('SELECT league, COUNT(*) n FROM players GROUP BY league').all();
+        const round = db.prepare('SELECT * FROM rounds ORDER BY gw').all();
+        return json(res, 200, { ok: true, players: rows, rounds: round.length, log: out });
+      } else if (p === '/api/admin/webhook-test') {
+        if (!webhooks.enabled()) return json(res, 400, { error: 'svix_not_configured' });
+        const r = await webhooks.send(webhooks.EVENTS.SQUAD_SAVED, { test: true, at: Date.now() }, { eventId: 'test-' + Date.now() });
+        L('webhook test sent: ' + r.id);
+        return json(res, 200, { ok: true, eventType: r.eventType, id: r.id });
+      } else return json(res, 404, { error: 'not_found' });
       return json(res, 200, { ok: true, log: out });
     } catch (e) { return json(res, 500, { error: String(e.message), log: out }); }
   }
 
+  // public football data
+  if (p === '/api/rounds' && m === 'GET') {
+    const now = Date.now();
+    const rounds = db.prepare('SELECT gw,name,deadline,finished FROM rounds ORDER BY gw').all()
+      .map(r => ({ ...r, locked: now >= r.deadline }));
+    const w = fantasy.windows(db, now);
+    return json(res, 200, { rounds, live: w.live, pick: w.pick, now });
+  }
+
+  if (p === '/api/fixtures' && m === 'GET') {
+    const gw = +q.get('gw') || fantasy.windows(db).live || fantasy.windows(db).pick;
+    const rows = db.prepare('SELECT * FROM fixtures WHERE gw=? ORDER BY kickoff').all(gw);
+    return json(res, 200, { gw, fixtures: rows });
+  }
+
+  if (p === '/api/players' && m === 'GET') {
+    const where = []; const args = [];
+    const league = q.get('league'); if (league && league !== 'ALL') { where.push('league=?'); args.push(league); }
+    const pos = q.get('pos'); if (pos && pos !== 'ALL') { where.push('pos=?'); args.push(pos); }
+    const team = q.get('team'); if (team) { where.push('team_id=?'); args.push(team); }
+    const search = (q.get('q') || '').trim();
+    if (search) { where.push('(name LIKE ? OR team_name LIKE ?)'); args.push('%' + search + '%', '%' + search + '%'); }
+    const maxPrice = +q.get('maxPrice'); if (maxPrice) { where.push('price<=?'); args.push(maxPrice); }
+    const sort = { price: 'price ASC', priceDesc: 'price DESC', points: 'total_points DESC', form: 'form DESC', name: 'name ASC' }[q.get('sort')] || 'total_points DESC';
+    const limit = Math.min(+q.get('limit') || 80, 300);
+    const sql = `SELECT id,name,full_name,pos,team_id,team_name,team_short,league,price,photo,status,chance,news,form,ownership,total_points,minutes,goals,assists,
+        (SELECT points FROM stats s WHERE s.player_id=players.id AND s.gw=?) gw_points
+      FROM players ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY ${sort} LIMIT ${limit}`;
+    const gw = +q.get('gw') || fantasy.windows(db).live || 0;
+    return json(res, 200, { players: db.prepare(sql).all(gw, ...args), gw });
+  }
+
+  if (p === '/api/teams' && m === 'GET') {
+    const league = q.get('league');
+    const rows = league && league !== 'ALL'
+      ? db.prepare('SELECT * FROM teams WHERE league=? ORDER BY name').all(league)
+      : db.prepare('SELECT * FROM teams ORDER BY league, name').all();
+    return json(res, 200, { teams: rows });
+  }
+
+  if (p === '/api/leaderboard' && m === 'GET') {
+    const gw = +q.get('gw') || 0;
+    return json(res, 200, { gw: gw || null, rows: fantasy.leaderboard(db, gw || null, 100) });
+  }
+
+  // everything below needs a session
   const u = auth(req);
   if (!u) return json(res, 401, { error: 'unauthorized' });
   const now = Date.now();
+  const w = fantasy.windows(db, now);
 
-  if (p === '/api/me' && m === 'GET') return json(res, 200, { ...auth_.pub(u), current: duel.currentFor(ctx, u.id), now });
+  if (p === '/api/me' && m === 'GET') {
+    return json(res, 200, {
+      user: auth_.pub(u),
+      stats: fantasy.myStats(db, u.id),
+      windows: { live: w.live, pick: w.pick, lastFinished: w.lastFinished },
+      round: w.live ? fantasy.roundBoard(db, u.id, w.live) : null,
+      squad: w.live ? squadPayload(u.id, w.live) : null,
+      now,
+    });
+  }
   if (p === '/api/logout' && m === 'POST') { auth_.logout(db, bearer(req)); return json(res, 200, { ok: true }); }
-  if (p === '/api/profile' && m === 'GET') return json(res, 200, prof.profile(db, u.id, true));
   if (p === '/api/profile' && m === 'POST') {
     const b = await body(req), nm = auth_.cleanName(b.name);
     if (!nm) return json(res, 400, { error: 'name_required' });
-    const c = COUNTRIES.includes(b.country) ? b.country : u.country;
-    db.prepare('UPDATE users SET name=?, country=? WHERE id=?').run(nm, c, u.id);
-    return json(res, 200, { ok: true });
+    db.prepare('UPDATE users SET name=? WHERE id=?').run(nm, u.id);
+    return json(res, 200, { ok: true, user: auth_.pub(db.prepare('SELECT * FROM users WHERE id=?').get(u.id)) });
   }
-  if (p === '/api/queue' && m === 'POST') return json(res, 200, duel.joinQueue(ctx, u.id, now));
-  if (p === '/api/queue' && m === 'GET') return json(res, 200, duel.pollQueue(ctx, u.id, now));
-  if (p === '/api/queue' && m === 'DELETE') { duel.leaveQueue(ctx, u.id); return json(res, 200, { ok: true }); }
-
-  let mm = p.match(/^\/api\/duel\/([a-f0-9]+)$/);
-  if (mm && m === 'GET') {
-    const v = duel.getDuel(ctx, mm[1], u.id, now);
-    return v ? json(res, 200, v) : json(res, 404, { error: 'not_found' });
+  if (p === '/api/squad' && m === 'GET') {
+    const gw = +q.get('gw') || w.pick || w.live;
+    const sq = squadPayload(u.id, gw);
+    const round = fantasy.roundInfo(db, gw);
+    return json(res, 200, { gw, round, squad: sq, locked: round ? fantasy.isLocked(round, now) : true });
   }
-  mm = p.match(/^\/api\/duel\/([a-f0-9]+)\/(pick|captain)$/);
-  if (mm && m === 'POST') {
+  if (p === '/api/squad' && m === 'POST') {
     const b = await body(req);
-    const r = mm[2] === 'pick' ? duel.pick(ctx, mm[1], u.id, String(b.player || ''), now) : duel.setCaptain(ctx, mm[1], u.id, String(b.player || ''), now);
-    return json(res, r.code || 200, r);
+    const gw = +b.gw || w.pick;
+    const picks = Array.isArray(b.picks) ? b.picks.map(String) : [];
+    const r = fantasy.save(db, u.id, gw, picks, String(b.captain || ''), now);
+    if (r.code !== 200) return send(r);
+    webhooks.emit(webhooks.EVENTS.SQUAD_SAVED, {
+      userId: u.id, name: u.name, gw, spent: r.spent, captain: String(b.captain || ''), players: picks.length,
+    }, log);
+    return json(res, 200, { ok: true, spent: r.spent, squad: squadPayload(u.id, gw) });
   }
   return json(res, 404, { error: 'not_found' });
 }
 
 function staticFile(req, res, url) {
-  let f = url.pathname === '/' ? '/index.html' : url.pathname;
+  let f = url.pathname === '/' ? '/index.html' : decodeURIComponent(url.pathname);
   const full = path.normalize(path.join(PUB, f));
   if (!full.startsWith(PUB + path.sep) && full !== PUB) { res.writeHead(403); return res.end(); }
   fs.readFile(full, (err, buf) => {
-    if (err) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Not found'); }
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(full)] || 'application/octet-stream', 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' });
+    if (err) {
+      if (!path.extname(full)) return fs.readFile(path.join(PUB, 'index.html'), (e2, b2) => {
+        if (e2) { res.writeHead(404); return res.end('Not found'); }
+        res.writeHead(200, { 'Content-Type': MIME['.html'] }); res.end(b2);
+      });
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('Not found');
+    }
+    res.writeHead(200, {
+      'Content-Type': MIME[path.extname(full)] || 'application/octet-stream',
+      'Cache-Control': path.basename(full) === 'index.html' ? 'no-cache' : 'public, max-age=3600',
+      'X-Content-Type-Options': 'nosniff',
+    });
     res.end(buf);
   });
 }
 
 const server = http.createServer(async (req, res) => {
-  const ip = req.socket.remoteAddress;
+  const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0];
   try {
     const url = new URL(req.url, 'http://x');
     if (url.pathname.startsWith('/api/')) {
-      if (limited((req.headers['x-forwarded-for'] || ip || '').split(',')[0])) return json(res, 429, { error: 'slow_down' });
+      if (limited(ip)) return json(res, 429, { error: 'slow_down' });
       return await api(req, res, url);
     }
     return staticFile(req, res, url);
@@ -154,18 +276,14 @@ const server = http.createServer(async (req, res) => {
 });
 
 if (require.main === module) {
-  server.listen(PORT, () => log(`Draft Duel on http://localhost:${PORT}  mode=${DEMO ? 'DEMO (simulated results)' : APIF ? 'API-Football season ' + SEASON + (REPLAY ? ' (replay)' : ' (live)') : 'LIVE (football-data.org)'}`));
-  if (!DEMO && (KEY || APIF)) {
-    const tick = async () => {
-      try {
-        const open = db.prepare("SELECT v FROM meta WHERE k='open_md'").get();
-        if (!open) { await doRound(log); return; }
-        const r = await doResults(log);
-        if (r.finished) await doRound(log);
-      } catch (e) { log('sync error: ' + e.message); }
-    };
-    tick();
-    setInterval(tick, 30 * 60 * 1000).unref();
-  }
+  server.listen(PORT, '0.0.0.0', () => log(`fantasy on http://0.0.0.0:${PORT}`));
+  const tick = async () => {
+    try {
+      const out = await sync.tick(db, log);
+      if (out) log('tick ok');
+    } catch (e) { log('sync error: ' + e.message); }
+  };
+  tick();
+  setInterval(tick, 10 * 60 * 1000).unref();
 }
-module.exports = { server, ctx };
+module.exports = { server, db };

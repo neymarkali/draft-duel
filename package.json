@@ -1,8 +1,17 @@
 {
-  "name": "draft-duel",
-  "version": "0.1.0",
+  "name": "fantasy-duel",
+  "version": "1.0.0",
   "private": true,
-  "description": "Draft Duel: head-to-head fantasy football draft for LaLiga and Serie A",
-  "engines": { "node": ">=22.5" },
-  "scripts": { "start": "node --no-warnings server.js", "test": "node --no-warnings test.js" }
+  "description": "Fantasy football: 11 players per gameweek, a shared budget, a captain and one global leaderboard. Real data from the Premier League and, with an API key, La Liga and Serie A.",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "start": "node --no-warnings server.js",
+    "test": "node --no-warnings test.js",
+    "apk": "node build-apk.js"
+  },
+  "dependencies": {
+    "svix": "2.11.1"
+  }
 }

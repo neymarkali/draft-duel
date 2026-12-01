@@ -2,7 +2,10 @@ node_modules
 data/*.db*
 .env
 
+# Android build output and the local signing key
 android-app/node_modules
 android-app/android
 android-app/capacitor.config.json
-DraftDuel.apk
+android-app/keystore
+FantasyDuel.apk
+public/fantasy-duel.apk

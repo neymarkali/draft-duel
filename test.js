@@ -1,100 +1,207 @@
 'use strict';
-// Smoke test: two humans draft against each other, then one human plays a bot. Run: node test.js
-process.env.DB_PATH = require('node:path').join(require('node:os').tmpdir(), 'dd-test-' + Date.now() + '.db');
-process.env.DEMO = '1';
+// End-to-end check against the real football APIs.
+// Run: node test.js
+process.env.DB_PATH = '/tmp/fantasy-test.db';
+try { require('node:fs').rmSync('/tmp/fantasy-test.db'); } catch (_) {}
+try { require('node:fs').rmSync('/tmp/fantasy-test.db-wal'); } catch (_) {}
+
 const assert = require('node:assert');
-const { server } = require('./server');
+const { server, db } = require('./server');
+const sync = require('./lib/sync');
+const fantasy = require('./lib/fantasy');
 
-function client(base) {
-  let token = null;
-  const call = async (m, p, b) => {
-    const r = await fetch(base + p, { method: m, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) }, body: b ? JSON.stringify(b) : undefined });
-    return { s: r.status, j: await r.json() };
-  };
-  return { call, join: async (name, country) => { const r = await call('POST', '/api/register', { name, country, email: name.toLowerCase() + '@example.com', password: 'secret-pass-1' }); assert.strictEqual(r.s, 200, JSON.stringify(r.j)); token = r.j.token; return r; },
-    setToken: (t) => { token = t; } };
+const PORT = 3999;
+const BASE = 'http://127.0.0.1:' + PORT;
+let failures = 0;
+function check(name, fn) {
+  return Promise.resolve().then(fn).then(() => console.log('  ✓ ' + name))
+    .catch(e => { failures++; console.log('  ✗ ' + name + ' — ' + e.message); });
 }
-const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+async function req(path, { method = 'GET', body, token } = {}) {
+  const r = await fetch(BASE + path, {
+    method,
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const j = await r.json().catch(() => ({}));
+  return { status: r.status, body: j };
+}
 
-async function playOut(c, id, label) {
-  for (let i = 0; i < 200; i++) {
-    const { j: d } = await c.call('GET', '/api/duel/' + id);
-    if (d.status === 'done') return d;
-    if (d.status === 'drafting' && d.order[d.turn] === 'me') {
-      const free = d.pool.filter(p => !p.t).sort((a, b) => b.o - a.o)[0];
-      const r = await c.call('POST', `/api/duel/${id}/pick`, { player: free.id });
-      assert.strictEqual(r.s, 200, label + ' pick failed ' + JSON.stringify(r.j));
-    } else if (d.status === 'captain' && !d.captain.me) {
-      const r = await c.call('POST', `/api/duel/${id}/captain`, { player: d.picks.me[0] });
-      assert.strictEqual(r.s, 200, label + ' captain failed');
-    } else await sleep(150);
+(async () => {
+  await new Promise(r => server.listen(PORT, '127.0.0.1', r));
+  console.log('\n[1] syncing real football data');
+  await sync.syncStatic(db, m => console.log('  ' + m));
+
+  const players = db.prepare('SELECT COUNT(*) c FROM players').get().c;
+  const rounds = db.prepare('SELECT COUNT(*) c FROM rounds').get().c;
+  console.log(`  players=${players} rounds=${rounds}`);
+  assert(players > 400, 'expected real players');
+
+  console.log('\n[2] API checks');
+  let token = '';
+  await check('config exposes rules and real data counts', async () => {
+    const r = await req('/api/config');
+    assert.equal(r.status, 200);
+    assert.equal(r.body.budget, 80);
+    assert.equal(r.body.maxGK, 1);
+    assert.equal(r.body.size, 11);
+    assert(r.body.data.players > 400);
+  });
+  await check('register creates a session', async () => {
+    const r = await req('/api/register', { method: 'POST', body: { email: 'player@test.com', password: 'password123', name: 'مختبر' } });
+    assert.equal(r.status, 200);
+    token = r.body.token;
+    assert(token);
+  });
+  await check('players endpoint returns only real players', async () => {
+    const r = await req('/api/players?pos=GK&limit=20');
+    assert.equal(r.status, 200);
+    assert(r.body.players.length > 0);
+    for (const p of r.body.players) assert(p.name && p.price > 0 && p.team_name);
+  });
+  await check('rounds are real gameweeks with deadlines', async () => {
+    const r = await req('/api/rounds');
+    assert(r.body.rounds.length > 10);
+    assert(r.body.rounds.every(x => x.deadline > 0));
+  });
+
+  console.log('\n[3] squad rules');
+  const w = fantasy.windows(db);
+  console.log(`  live=${w.live} pick=${w.pick}`);
+  assert(w.pick, 'a pickable round is required');
+  const round = fantasy.roundInfo(db, w.pick);
+  assert(round.deadline > Date.now(), 'pickable round must not be locked');
+
+  const pool = db.prepare("SELECT * FROM players WHERE status='a' ORDER BY price ASC, total_points DESC").all();
+  const byPos = { GK: [], DEF: [], MID: [], FWD: [] };
+  for (const p of pool) byPos[p.pos].push(p);
+  for (const k of Object.keys(byPos)) byPos[k].sort((a, b) => a.price - b.price);
+
+  // cheapest legal 3-5-2 respecting the club limit
+  const picks = []; const club = {};
+  for (const pos of ['GK', 'DEF', 'DEF', 'DEF', 'MID', 'MID', 'MID', 'MID', 'MID', 'FWD', 'FWD']) {
+    const p = byPos[pos].find(x => (club[x.team_id] || 0) < 3 && !picks.some(y => y.id === x.id));
+    assert(p, 'no player for ' + pos);
+    picks.push(p); club[p.team_id] = (club[p.team_id] || 0) + 1;
   }
-  throw new Error(label + ' did not finish');
-}
+  const spend = Math.round(picks.reduce((a, p) => a + p.price, 0) * 10) / 10;
+  console.log(`  cheapest legal squad costs ${spend}m`);
+  const captain = picks[0].id;
 
-server.listen(0, async () => {
-  const base = 'http://localhost:' + server.address().port;
-  try {
-    const a = client(base), b = client(base);
-    await a.join('Ahmad', 'SY'); await b.join('Omar', 'EG');
-    assert.strictEqual((await a.call('POST', '/api/queue')).j.status, 'waiting');
-    const qb = (await b.call('POST', '/api/queue')).j;
-    assert.strictEqual(qb.status, 'matched');
-    const qa = (await a.call('GET', '/api/queue')).j;
-    assert.strictEqual(qa.status, 'matched'); assert.strictEqual(qa.duel, qb.duel);
-    const id = qa.duel;
+  await check('rejects a squad with the wrong number of players', async () => {
+    const r = await req('/api/squad', { method: 'POST', token, body: { gw: w.pick, picks: picks.slice(0, 10).map(p => p.id), captain } });
+    assert.equal(r.status, 400);
+    assert.equal(r.body.error, 'need_11');
+  });
+  await check('rejects a missing captain', async () => {
+    const r = await req('/api/squad', { method: 'POST', token, body: { gw: w.pick, picks: picks.map(p => p.id), captain: '' } });
+    assert.equal(r.status, 400);
+    assert.equal(r.body.error, 'captain_required');
+  });
+  await check('rejects a squad over the budget', async () => {
+    const rich = db.prepare("SELECT * FROM players WHERE status='a' ORDER BY price DESC").all();
+    const c = {}; const set = [];
+    for (const p of rich) {
+      if (set.length >= 11) break;
+      if (p.pos === 'GK' && set.some(x => x.pos === 'GK')) continue;
+      if ((c[p.team_id] || 0) >= 3) continue;
+      c[p.team_id] = (c[p.team_id] || 0) + 1; set.push(p);
+    }
+    const r = await req('/api/squad', { method: 'POST', token, body: { gw: w.pick, picks: set.map(x => x.id), captain: set[0].id } });
+    assert.equal(r.status, 400, 'expensive squad should fail');
+    assert.equal(r.body.error, 'over_budget');
+  });
+  await check('rejects a second goalkeeper', async () => {
+    const gk = db.prepare("SELECT * FROM players WHERE pos='GK' AND status='a' ORDER BY price ASC")
+      .all().find(g => !picks.some(p => p.id === g.id));
+    const set = picks.map((p, i) => (i === picks.length - 1 ? gk : p));
+    const r = await req('/api/squad', { method: 'POST', token, body: { gw: w.pick, picks: set.map(p => p.id), captain: set[0].id } });
+    assert.equal(r.status, 400);
+    assert(r.body.errors.includes('two_keepers'), JSON.stringify(r.body));
+  });
+  await check('accepts any 11-player mix, even with no goalkeeper', async () => {
+    const out = [];
+    for (const pos of ['DEF', 'DEF', 'DEF', 'DEF', 'MID', 'MID', 'MID', 'MID', 'FWD', 'FWD', 'FWD']) {
+      const p = db.prepare("SELECT * FROM players WHERE pos=? AND status='a' ORDER BY price ASC").all(pos)
+        .find(x => !out.some(y => y.id === x.id) && out.reduce((n, y) => n + (y.team_id === x.team_id ? 1 : 0), 0) < 3);
+      assert(p, 'no player for ' + pos);
+      out.push(p);
+    }
+    const r = await req('/api/squad', { method: 'POST', token, body: { gw: w.pick, picks: out.map(p => p.id), captain: out[0].id } });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.squad.formation, '4-4-3');
+    const back = await req('/api/squad', { method: 'POST', token, body: { gw: w.pick, picks: picks.map(p => p.id), captain } });
+    assert.equal(back.status, 200);
+  });
+  await check('saves a legal 11-player squad with a captain', async () => {
+    const r = await req('/api/squad', { method: 'POST', token, body: { gw: w.pick, picks: picks.map(p => p.id), captain } });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert(Math.abs(r.body.spent - spend) < 0.001);
+  });
+  await check('squad reads back with real player data and the captain doubled', async () => {
+    const r = await req('/api/squad?gw=' + w.pick, { token });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.squad.picks.length, 11);
+    assert.equal(r.body.squad.captain, captain);
+    assert(r.body.squad.picks.every(p => p.name && p.team_name && p.price > 0));
+  });
+  await check('rejects too many players from one club', async () => {
+    const teamId = picks[0].team_id;
+    const clubPlayers = db.prepare("SELECT * FROM players WHERE team_id=? AND status='a'").all(teamId);
+    const alt = db.prepare("SELECT * FROM players WHERE pos=? AND team_id<>? AND status='a' ORDER BY price ASC LIMIT 1");
+    const set = picks.map(p => p.team_id === teamId ? (clubPlayers.find(c => c.pos === p.pos) || p) : p);
+    let replaced = 0;
+    for (let i = 0; i < 4; i++) {
+      const other = alt.get(set[i].pos, teamId);
+      if (other) { set[i] = other; }
+    }
+    for (let i = 4; i < 11; i++) {
+      const cp = clubPlayers.find(c => c.pos === set[i].pos && !set.some(s => s.id === c.id));
+      if (cp && !set.some(s => s.id === cp.id)) { set[i] = cp; replaced++; }
+    }
+    const r = await req('/api/squad', { method: 'POST', token, body: { gw: w.pick, picks: set.map(p => p.id), captain: set[0].id } });
+    if (r.status === 200) throw new Error('club limit was not enforced (test squad may have failed to breach it)');
+    assert(r.body.errors.includes('too_many_from_club') || r.body.error === 'too_many_from_club', JSON.stringify(r.body));
+  });
+  await check('locked round rejects edits', async () => {
+    const past = db.prepare('SELECT * FROM rounds WHERE deadline < ? ORDER BY gw DESC LIMIT 1').get(Date.now());
+    if (!past) return;
+    const r = await req('/api/squad', { method: 'POST', token, body: { gw: past.gw, picks: picks.map(p => p.id), captain } });
+    assert.equal(r.status, 423);
+  });
 
-    // account checks
-    const anon = client(base);
-    assert.strictEqual((await anon.call('GET', '/api/me')).s, 401, 'no session -> 401');
-    assert.strictEqual((await anon.call('POST', '/api/register', { name: 'X', country: 'SY', email: 'ahmad@example.com', password: 'secret-pass-1' })).s, 409, 'duplicate email');
-    assert.strictEqual((await anon.call('POST', '/api/register', { name: 'X', country: 'SY', email: 'new@example.com', password: 'short' })).s, 400, 'weak password');
-    assert.strictEqual((await anon.call('POST', '/api/login', { email: 'ahmad@example.com', password: 'wrong-password' })).s, 401, 'bad password');
-    const li = await anon.call('POST', '/api/login', { email: 'AHMAD@example.com', password: 'secret-pass-1' });
-    assert.strictEqual(li.s, 200); anon.setToken(li.j.token);
-    assert.strictEqual((await anon.call('GET', '/api/me')).j.name, 'Ahmad');
-    assert.strictEqual((await anon.call('POST', '/api/logout')).s, 200);
-    assert.strictEqual((await anon.call('GET', '/api/me')).s, 401, 'logged out session is dead');
+  console.log('\n[4] scoring + leaderboard');
+  await check('live round scoring writes real points', async () => {
+    if (!w.live) return;
+    await sync.refresh(db, m => console.log('  ' + m));
+    const st = db.prepare('SELECT COUNT(*) c, SUM(points) s FROM stats WHERE gw=?').get(w.live);
+    assert(st.c > 100, 'expected real player statistics');
+    console.log(`  gameweek ${w.live}: ${st.c} player rows, ${st.s} total points`);
+  });
+  await check('leaderboard returns a single global ranking', async () => {
+    const r = await req('/api/leaderboard');
+    assert.equal(r.status, 200);
+    assert(r.body.rows.length >= 1);
+    assert.equal(r.body.rows[0].rank, 1);
+    assert(r.body.rows[0].name);
+  });
+  await check('second user appears on the same global board', async () => {
+    const a = await req('/api/register', { method: 'POST', body: { email: 'two@test.com', password: 'password123', name: 'الثاني' } });
+    assert.equal(a.status, 200);
+    const saved = await req('/api/squad', { method: 'POST', token: a.body.token, body: { gw: w.pick, picks: picks.map(p => p.id), captain } });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    const r = await req('/api/leaderboard');
+    assert(r.body.rows.length >= 2);
+    assert(r.body.rows.every((x, i) => x.rank === i + 1));
+  });
+  await check('me returns rank and window', async () => {
+    const r = await req('/api/me', { token });
+    assert.equal(r.status, 200);
+    assert(r.body.user.name === 'مختبر');
+    assert(r.body.stats.rank >= 1);
+  });
 
-    // cheating checks
-    const d0 = (await a.call('GET', '/api/duel/' + id)).j;
-    assert.strictEqual(d0.pool.length, 14);
-    const notMine = d0.order[0] === 'me' ? b : a;
-    const bad = await notMine.call('POST', `/api/duel/${id}/pick`, { player: d0.pool[0].id });
-    assert.strictEqual(bad.s, 409, 'pick out of turn must be rejected');
-    const outsider = client(base); await outsider.join('Eve', 'TR');
-    assert.strictEqual((await outsider.call('GET', '/api/duel/' + id)).s, 404, 'outsiders cannot read a duel');
-
-    const [ra, rb] = await Promise.all([playOut(a, id, 'A'), playOut(b, id, 'B')]);
-    assert.strictEqual(ra.result.me.length, 5); assert.strictEqual(ra.result.opp.length, 5);
-    assert.strictEqual(ra.result.a, rb.result.b); assert.strictEqual(ra.result.b, rb.result.a);
-    const ids = new Set([...ra.picks.me, ...ra.picks.opp]); assert.strictEqual(ids.size, 10, 'no player picked twice');
-    console.log('human vs human OK:', ra.result.a, '-', ra.result.b);
-
-    const war = (await a.call('GET', '/api/war')).j.war;
-    const pts = Object.fromEntries(war.map(x => [x.c, x.v]));
-    assert.strictEqual(pts.SY + pts.EG, ra.result.a === ra.result.b ? 10 : 12);
-    console.log('war board OK', JSON.stringify(war.filter(x => x.v)));
-
-    // permanent record
-    const pa = (await a.call('GET', '/api/profile')).j;
-    assert.strictEqual(pa.stats.games, 1); assert.strictEqual(pa.recent.length, 1);
-    assert.strictEqual(pa.stats.wins + pa.stats.draws + pa.stats.losses, 1);
-    const pub = await client(base).call('GET', '/api/player/' + pa.id);
-    assert.strictEqual(pub.s, 200); assert.strictEqual(pub.j.name, 'Ahmad'); assert.ok(!('email' in pub.j), 'public profile must not expose email');
-    console.log('profile OK:', JSON.stringify(pa.stats));
-
-    // bot fallback
-    const c = client(base); await c.join('Solo', 'MA');
-    await c.call('POST', '/api/queue');
-    let q; for (let i = 0; i < 30; i++) { await sleep(500); q = (await c.call('GET', '/api/queue')).j; if (q.status === 'matched') break; }
-    assert.strictEqual(q.status, 'matched'); assert.ok(q.bot, 'should fall back to a bot');
-    const rc = await playOut(c, q.duel, 'C');
-    assert.strictEqual(rc.status, 'done');
-    console.log('human vs bot OK:', rc.result.a, '-', rc.result.b, 'vs', rc.opp.name);
-    const lb = (await a.call('GET', '/api/leaderboard')).j.top; assert.ok(Array.isArray(lb));
-    const pc = (await c.call('GET', '/api/profile')).j; assert.strictEqual(pc.stats.games, 1);
-    console.log('ALL PASSED');
-    process.exit(0);
-  } catch (e) { console.error('FAILED', e); process.exit(1); }
-});
+  console.log(failures ? `\n${failures} check(s) failed` : '\nall checks passed');
+  server.close();
+  process.exit(failures ? 1 : 0);
+})().catch(e => { console.error('FATAL', e); process.exit(1); });

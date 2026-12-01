@@ -1,26 +1,26 @@
-# Render Blueprint: one click deploy from a GitHub repo. Free plan is for TESTING only:
-# its disk is wiped on every restart/redeploy, so accounts and history are lost.
-# For real use switch to a paid plan and uncomment the disk block.
+# Render Blueprint. The free plan is for testing only: its disk is wiped on every
+# restart, so accounts and the leaderboard are lost. For real use take a paid plan
+# and uncomment the disk block below.
 services:
   - type: web
-    name: draft-duel
+    name: fantasy-duel
     runtime: docker
     plan: free
     healthCheckPath: /api/config
     envVars:
       - key: DB_PATH
-        value: /data/draft-duel.db
+        value: /data/fantasy.db
       - key: BASE_URL
         sync: false
       - key: ADMIN_KEY
         generateValue: true
-      - key: FOOTBALL_DATA_KEY
+      - key: APIF_KEY
         sync: false
-      - key: GOOGLE_CLIENT_ID
+      - key: SVIX_API_KEY
         sync: false
-      - key: RESEND_KEY
-        sync: false
-    # disk:            # paid plans only
+      - key: LEAGUES
+        value: PL,PD,SA
+    # disk:
     #   name: data
     #   mountPath: /data
     #   sizeGB: 1
