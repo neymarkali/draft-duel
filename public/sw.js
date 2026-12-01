@@ -1,6 +1,6 @@
 'use strict';
 // Offline shell for the installed web app. API responses are never cached.
-const CACHE = 'fantasy-v4';
+const CACHE = 'fantasy-v6';
 const SHELL = ['/', '/index.html', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (e) => {
